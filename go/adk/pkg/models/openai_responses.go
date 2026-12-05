@@ -5,13 +5,19 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"mime"
 	"net/http"
+	"regexp"
+	"slices"
 	"strings"
 
+	"github.com/openai/openai-go/v3"
+	"github.com/openai/openai-go/v3/option"
 	"github.com/openai/openai-go/v3/packages/param"
+	"github.com/openai/openai-go/v3/packages/ssestream"
 	"github.com/openai/openai-go/v3/responses"
 	"github.com/openai/openai-go/v3/shared"
 	"google.golang.org/adk/v2/model"
@@ -28,7 +34,7 @@ func generateContentResponses(
 	stream bool,
 	yield func(*model.LLMResponse, error) bool,
 ) {
-	input, instructions, err := genaiContentsToResponsesInput(req.Contents, req.Config)
+	input, instructions, err := genaiContentsToResponsesInput(req.Contents, req.Config, m.chatGPTPlan)
 	if err != nil {
 		yield(nil, err)
 		return
@@ -43,6 +49,14 @@ func generateContentResponses(
 		params.Instructions = param.NewOpt(instructions)
 	}
 	applyOpenAIResponsesConfig(&params, m.Config)
+	if m.chatGPTPlan {
+		if len(input) == 0 {
+			yield(nil, fmt.Errorf("ChatGPT plan usage requires at least one input item"))
+			return
+		}
+		params.Store = param.NewOpt(false)
+		params.Include = []responses.ResponseIncludable{responses.ResponseIncludableReasoningEncryptedContent}
+	}
 	if schema, err := structuredOutputSchema(req.Config); err != nil {
 		yield(nil, err)
 		return
@@ -55,14 +69,21 @@ func generateContentResponses(
 	}
 
 	if req.Config != nil && len(req.Config.Tools) > 0 {
-		params.Tools = genaiToolsToResponsesTools(req.Config.Tools)
-		params.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{
-			OfToolChoiceMode: param.NewOpt(responses.ToolChoiceOptionsAuto),
+		tools := genaiToolsToResponsesTools(req.Config.Tools)
+		if m.chatGPTPlan {
+			if len(tools) > 0 {
+				params.Input.OfInputItemList = slices.Insert(input, 0, responses.ResponseInputItemParamOfAdditionalTools(tools))
+			}
+		} else {
+			params.Tools = tools
+			params.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{
+				OfToolChoiceMode: param.NewOpt(responses.ToolChoiceOptionsAuto),
+			}
 		}
 	}
 
-	if stream {
-		runResponsesStreaming(ctx, m, params, yield)
+	if stream || m.chatGPTPlan {
+		runResponsesStreaming(ctx, m, params, stream, yield)
 	} else {
 		runResponsesNonStreaming(ctx, m, params, yield)
 	}
@@ -93,7 +114,7 @@ func applyOpenAIResponsesConfig(params *responses.ResponseNewParams, cfg *OpenAI
 
 const linkRule = "this provider integration can only pass http and https links"
 
-func genaiContentsToResponsesInput(contents []*genai.Content, config *genai.GenerateContentConfig) (responses.ResponseInputParam, string, error) {
+func genaiContentsToResponsesInput(contents []*genai.Content, config *genai.GenerateContentConfig, chatGPTPlan bool) (responses.ResponseInputParam, string, error) {
 	instructions := mergeSystemInstructionFromConfig("", config)
 
 	functionResponses := make(map[string]*genai.FunctionResponse)
@@ -118,7 +139,7 @@ func genaiContentsToResponsesInput(contents []*genai.Content, config *genai.Gene
 		}
 		role := strings.TrimSpace(content.Role)
 		var textParts []string
-		var functionCalls []*genai.FunctionCall
+		var functionCalls []*genai.Part
 		// contentParts keeps text and file parts in order; used once a file part exists.
 		var contentParts responses.ResponseInputMessageContentListParam
 		hasFile := false
@@ -131,7 +152,7 @@ func genaiContentsToResponsesInput(contents []*genai.Content, config *genai.Gene
 				textParts = append(textParts, part.Text)
 				contentParts = append(contentParts, responses.ResponseInputContentParamOfInputText(part.Text))
 			} else if part.FunctionCall != nil {
-				functionCalls = append(functionCalls, part.FunctionCall)
+				functionCalls = append(functionCalls, part)
 			} else if part.InlineData != nil && strings.HasPrefix(part.InlineData.MIMEType, "image/") {
 				hasFile = true
 				contentParts = append(contentParts, responsesInputImage(dataURL(part.InlineData.MIMEType, part.InlineData.Data)))
@@ -173,21 +194,44 @@ func genaiContentsToResponsesInput(contents []*genai.Content, config *genai.Gene
 					responses.EasyInputMessageRoleAssistant,
 				))
 			}
-			for _, fc := range functionCalls {
+			var outputs responses.ResponseInputParam
+			for _, part := range functionCalls {
+				fc := part.FunctionCall
 				argsJSON, _ := json.Marshal(nonNilFunctionCallArgs(fc.Args))
-				input = append(input, responses.ResponseInputItemParamOfFunctionCall(
-					string(argsJSON),
-					fc.ID,
-					fc.Name,
-				))
+				call := responses.ResponseInputItemParamOfFunctionCall(string(argsJSON), fc.ID, fc.Name)
+				var toolContext chatGPTPlanToolContext
+				if chatGPTPlan && len(part.ThoughtSignature) > 0 {
+					if err := json.Unmarshal(part.ThoughtSignature, &toolContext); err != nil {
+						return nil, "", fmt.Errorf("invalid ChatGPT plan function call context")
+					}
+					for _, reasoning := range toolContext.Reasoning {
+						input = append(input, responses.ResponseInputItemUnionParam{OfReasoning: chatGPTPlanReasoningParam(reasoning)})
+					}
+					if toolContext.Namespace != "" {
+						call.OfFunctionCall.Namespace = param.NewOpt(toolContext.Namespace)
+					}
+					if toolContext.ItemID != "" {
+						call.OfFunctionCall.ID = param.NewOpt(toolContext.ItemID)
+					}
+				}
+				input = append(input, call)
+				for _, reasoning := range toolContext.FollowingReasoning {
+					input = append(input, responses.ResponseInputItemUnionParam{OfReasoning: chatGPTPlanReasoningParam(reasoning)})
+				}
 				output := "No response available for this function call."
 				if fr := functionResponses[fc.ID]; fr != nil {
 					output = extractFunctionResponseContent(fr.Response)
 				}
 				functionOutput := responses.ResponseInputItemParamOfFunctionCallOutput(output)
 				functionOutput.OfFunctionCallOutput.CallID = param.NewOpt(fc.ID)
-				input = append(input, functionOutput)
+				if chatGPTPlan {
+					outputs = append(outputs, functionOutput)
+				} else {
+					input = append(input, functionOutput)
+				}
 			}
+			// Replay the provider's full call block before sending any tool results.
+			input = append(input, outputs...)
 			continue
 		}
 
@@ -317,13 +361,80 @@ func runResponsesNonStreaming(
 	yield(out, nil)
 }
 
+// chatGPTPlanToolContext preserves stateless provider context through the ADK tool loop.
+type chatGPTPlanToolContext struct {
+	Namespace          string                            `json:"namespace,omitempty"`
+	ItemID             string                            `json:"item_id,omitempty"`
+	Reasoning          []responses.ResponseReasoningItem `json:"reasoning,omitempty"`
+	FollowingReasoning []responses.ResponseReasoningItem `json:"following_reasoning,omitempty"`
+}
+
+// chatGPTPlanReasoningParam replays only input-schema fields. The streamed item's raw JSON
+// includes output-only values, such as status, that the stateless input rejects.
+func chatGPTPlanReasoningParam(item responses.ResponseReasoningItem) *responses.ResponseReasoningItemParam {
+	reasoning := &responses.ResponseReasoningItemParam{ID: item.ID, Summary: []responses.ResponseReasoningItemSummaryParam{}}
+	for _, summary := range item.Summary {
+		reasoning.Summary = append(reasoning.Summary, responses.ResponseReasoningItemSummaryParam{Text: summary.Text})
+	}
+	if item.EncryptedContent != "" {
+		reasoning.EncryptedContent = param.NewOpt(item.EncryptedContent)
+	}
+	return reasoning
+}
+
+// chatGPTPlanToolCalls uses output indexes because parallel items can finish out of order.
+func chatGPTPlanToolCalls(items []responses.ResponseOutputItemDoneEvent) ([]*genai.Part, error) {
+	slices.SortStableFunc(items, func(a, b responses.ResponseOutputItemDoneEvent) int {
+		return cmp.Compare(a.OutputIndex, b.OutputIndex)
+	})
+	var parts []*genai.Part
+	var context chatGPTPlanToolContext
+	var reasoning []responses.ResponseReasoningItem
+	for _, event := range items {
+		switch item := event.Item.AsAny().(type) {
+		case responses.ResponseReasoningItem:
+			reasoning = append(reasoning, item)
+		case responses.ResponseFunctionToolCall:
+			if len(parts) > 0 {
+				signature, err := json.Marshal(context)
+				if err != nil {
+					return nil, fmt.Errorf("could not preserve ChatGPT plan function call context")
+				}
+				parts[len(parts)-1].ThoughtSignature = signature
+			}
+			var args map[string]any
+			if item.Arguments != "" {
+				_ = json.Unmarshal([]byte(item.Arguments), &args)
+			}
+			parts = append(parts, newFunctionCallPart(item.Name, args, cmp.Or(item.CallID, item.ID), nil))
+			context = chatGPTPlanToolContext{Namespace: item.Namespace, ItemID: item.ID, Reasoning: reasoning}
+			reasoning = nil
+		}
+	}
+	if len(parts) > 0 {
+		context.FollowingReasoning = reasoning
+		signature, err := json.Marshal(context)
+		if err != nil {
+			return nil, fmt.Errorf("could not preserve ChatGPT plan function call context")
+		}
+		parts[len(parts)-1].ThoughtSignature = signature
+	}
+	return parts, nil
+}
+
 func runResponsesStreaming(
 	ctx context.Context,
 	m *OpenAIModel,
 	params responses.ResponseNewParams,
+	streamToCaller bool,
 	yield func(*model.LLMResponse, error) bool,
 ) {
-	stream := m.Client.Responses.NewStreaming(ctx, params, openAIPassthroughOpts(ctx, m)...)
+	opts := openAIPassthroughOpts(ctx, m)
+	var response *http.Response
+	if m.chatGPTPlan {
+		opts = append(opts, option.WithResponseInto(&response))
+	}
+	stream := m.Client.Responses.NewStreaming(ctx, params, opts...)
 	defer stream.Close()
 
 	var aggregatedText strings.Builder
@@ -331,6 +442,8 @@ func runResponsesStreaming(
 	var toolCallOrder []string
 	var usage *genai.GenerateContentResponseUsageMetadata
 	var finishReason = genai.FinishReasonStop
+	var completed bool
+	var planItems []responses.ResponseOutputItemDoneEvent
 
 	for stream.Next() {
 		event := stream.Current()
@@ -340,7 +453,7 @@ func runResponsesStreaming(
 				continue
 			}
 			aggregatedText.WriteString(v.Delta)
-			if !yield(&model.LLMResponse{
+			if streamToCaller && !yield(&model.LLMResponse{
 				Partial:      true,
 				TurnComplete: false,
 				Content: &genai.Content{
@@ -351,6 +464,10 @@ func runResponsesStreaming(
 				return
 			}
 		case responses.ResponseOutputItemDoneEvent:
+			if m.chatGPTPlan {
+				planItems = append(planItems, v)
+				continue
+			}
 			if fc, ok := v.Item.AsAny().(responses.ResponseFunctionToolCall); ok {
 				var args map[string]any
 				if fc.Arguments != "" {
@@ -366,9 +483,24 @@ func runResponsesStreaming(
 				toolCalls[callID] = newFunctionCallPart(fc.Name, args, callID, nil)
 			}
 		case responses.ResponseCompletedEvent:
+			completed = true
 			usage = responsesUsageToGenai(v.Response.Usage)
 			finishReason = responsesStatusToFinishReason(v.Response.Status)
+		case responses.ResponseFailedEvent:
+			if m.chatGPTPlan {
+				yield(nil, chatGPTPlanProviderError(0, string(v.Response.Error.Code), ""))
+				return
+			}
+		case responses.ResponseErrorEvent:
+			if m.chatGPTPlan {
+				yield(nil, chatGPTPlanProviderError(0, v.Code, v.Param))
+				return
+			}
 		case responses.ResponseIncompleteEvent:
+			if m.chatGPTPlan {
+				yield(nil, fmt.Errorf("OpenAI Responses stream ended with %s", event.Type))
+				return
+			}
 			usage = responsesUsageToGenai(v.Response.Usage)
 			finishReason = genai.FinishReasonMaxTokens
 		}
@@ -378,7 +510,36 @@ func runResponsesStreaming(
 		if ctx.Err() == context.Canceled {
 			return
 		}
+		if m.chatGPTPlan {
+			var code, field string
+			if providerErr, ok := errors.AsType[*openai.Error](err); ok {
+				code, field = providerErr.Code, providerErr.Param
+			} else if streamErr, ok := errors.AsType[*ssestream.StreamError](err); ok {
+				// The SDK reports an in-stream error object with its raw text. Keep only its code.
+				var event struct {
+					Error struct {
+						Code  string `json:"code"`
+						Type  string `json:"type"`
+						Param string `json:"param"`
+					} `json:"error"`
+				}
+				if json.Unmarshal(streamErr.Event.Data, &event) == nil {
+					code, field = cmp.Or(event.Error.Code, event.Error.Type), event.Error.Param
+				}
+			}
+			var status int
+			if response != nil && response.StatusCode >= 300 {
+				status = response.StatusCode
+			}
+			yield(nil, chatGPTPlanProviderError(status, code, field))
+			return
+		}
 		_ = yield(&model.LLMResponse{ErrorCode: "STREAM_ERROR", ErrorMessage: err.Error()}, nil)
+		return
+	}
+
+	if m.chatGPTPlan && !completed {
+		yield(nil, fmt.Errorf("OpenAI Responses stream ended without response.completed"))
 		return
 	}
 
@@ -386,8 +547,17 @@ func runResponsesStreaming(
 	if text := aggregatedText.String(); text != "" {
 		finalParts = append(finalParts, &genai.Part{Text: text})
 	}
-	for _, id := range toolCallOrder {
-		finalParts = append(finalParts, toolCalls[id])
+	if m.chatGPTPlan {
+		calls, err := chatGPTPlanToolCalls(planItems)
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		finalParts = append(finalParts, calls...)
+	} else {
+		for _, id := range toolCallOrder {
+			finalParts = append(finalParts, toolCalls[id])
+		}
 	}
 
 	out := &model.LLMResponse{
@@ -398,6 +568,62 @@ func runResponsesStreaming(
 		Content:       &genai.Content{Role: string(genai.RoleModel), Parts: finalParts},
 	}
 	_ = yield(out, nil)
+}
+
+// chatGPTPlanProviderError reports only documented codes and fixed recovery text.
+var (
+	chatGPTPlanSafeCode  = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
+	chatGPTPlanSafeField = regexp.MustCompile(`^[A-Za-z0-9_.\[\]]{1,80}$`)
+)
+
+func chatGPTPlanProviderError(status int, code, field string) error {
+	var recovery string
+	switch code {
+	case "subscription_sharing_user_not_eligible":
+		recovery = "ChatGPT plan usage is unavailable for this account or workspace"
+	case "subscription_sharing_usage_limit_exceeded":
+		recovery = "the usage limit was reached. Review Usage in ChatGPT settings"
+	case "subscription_sharing_usage_unavailable", "subscription_sharing_user_unavailable":
+		recovery = "ChatGPT plan usage is temporarily unavailable. Try again later"
+	case "subscription_sharing_unsupported_capability":
+		recovery = "the selected model, input, or tool is unavailable through ChatGPT plan usage"
+	case "subscription_sharing_route_not_supported":
+		recovery = "verify that the integration uses the public Responses endpoint"
+	case "subscription_sharing_invalid_user":
+		recovery = "the subscriber credential could not be verified"
+	case "chatpass_v2_scope_not_authorized", "chatpass_v2_invalid_authorization_context":
+		recovery = "verify the OAuth client and granted ChatGPT plan permissions"
+	default:
+		// Undocumented codes are shown only when shaped like an enum, never as free text.
+		if !chatGPTPlanSafeCode.MatchString(code) {
+			code = ""
+		}
+		switch status {
+		case http.StatusUnauthorized:
+			recovery = "verify the selected ChatGPT account and granted scopes"
+		case http.StatusForbidden:
+			recovery = "a permission or policy blocked the request"
+		case http.StatusTooManyRequests:
+			recovery = "the request was rate limited. Review Usage in ChatGPT settings"
+		case http.StatusServiceUnavailable:
+			recovery = "ChatGPT plan usage is temporarily unavailable. Try again later"
+		default:
+			recovery = "OpenAI Responses did not complete the request"
+		}
+	}
+
+	message := "ChatGPT plan request failed"
+	if status != 0 {
+		message += fmt.Sprintf(" (HTTP %d)", status)
+	}
+	if code != "" {
+		message += " [" + code + "]"
+	}
+	// A request field path such as input[3].id helps diagnose rejections without echoing values.
+	if chatGPTPlanSafeField.MatchString(field) {
+		message += " at " + field
+	}
+	return fmt.Errorf("%s: %s", message, recovery)
 }
 
 func responseToLLMResponse(resp *responses.Response) *model.LLMResponse {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"strings"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
@@ -17,6 +19,7 @@ import (
 const (
 	OpenAIAPIFormatChatCompletions = "chatCompletions"
 	OpenAIAPIFormatResponses       = "responses"
+	openAIPublicBaseURL            = "https://api.openai.com/v1/"
 )
 
 // OpenAIConfig holds OpenAI configuration
@@ -62,14 +65,24 @@ type AzureOpenAIConfig struct {
 
 // OpenAIModel implements model.LLM (see openai_adk.go) for OpenAI/Azure OpenAI.
 type OpenAIModel struct {
-	Config  *OpenAIConfig
-	Client  openai.Client
-	IsAzure bool
-	Logger  *slog.Logger
+	Config      *OpenAIConfig
+	Client      openai.Client
+	IsAzure     bool
+	chatGPTPlan bool
+	Logger      *slog.Logger
 }
 
 // NewOpenAIModel creates a new OpenAI model instance.
 func NewOpenAIModel(ctx context.Context, config *OpenAIConfig) (*OpenAIModel, error) {
+	chatGPTPlan, _, err := env.OpenAIChatGPTPlan.LookupWithError()
+	if err != nil {
+		return nil, err
+	}
+	if chatGPTPlan {
+		if err := validateChatGPTPlanConfig(config); err != nil {
+			return nil, err
+		}
+	}
 	apiKey, err := resolveOpenAIAPIKey(ctx, config)
 	if err != nil {
 		return nil, err
@@ -80,12 +93,20 @@ func NewOpenAIModel(ctx context.Context, config *OpenAIConfig) (*OpenAIModel, er
 		// client sends no Authorization header.
 		option.WithAPIKey(apiKey),
 	}
-	if config.BaseUrl != "" {
+	if chatGPTPlan {
+		if apiKey != env.EgressCredentialPlaceholder {
+			return nil, fmt.Errorf("ChatGPT plan usage requires an egress-bound Sign in with ChatGPT credential")
+		}
+		opts = append(opts, option.WithBaseURL(openAIPublicBaseURL), option.WithMaxRetries(0))
+	} else if config.BaseUrl != "" {
 		opts = append(opts, option.WithBaseURL(config.BaseUrl))
 	}
 	httpClient, err := BuildHTTPClient(config.TransportConfig)
 	if err != nil {
 		return nil, err
+	}
+	if chatGPTPlan {
+		httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	}
 	if len(config.Headers) > 0 {
 		logger.InfoContext(ctx, "setting default headers for OpenAI client", "headers_count", len(config.Headers))
@@ -95,11 +116,33 @@ func NewOpenAIModel(ctx context.Context, config *OpenAIConfig) (*OpenAIModel, er
 	client := openai.NewClient(opts...)
 	logger.InfoContext(ctx, "initialized OpenAI model", "model", config.Model, "base_url", config.BaseUrl)
 	return &OpenAIModel{
-		Config:  config,
-		Client:  client,
-		IsAzure: false,
-		Logger:  logger,
+		Config:      config,
+		Client:      client,
+		IsAzure:     false,
+		chatGPTPlan: chatGPTPlan,
+		Logger:      logger,
 	}, nil
+}
+
+func validateChatGPTPlanConfig(config *OpenAIConfig) error {
+	if config.APIFormat != OpenAIAPIFormatResponses {
+		return fmt.Errorf("ChatGPT plan usage requires OpenAI apiFormat responses")
+	}
+	if config.BaseUrl != "" && config.BaseUrl != openAIPublicBaseURL && config.BaseUrl+"/" != openAIPublicBaseURL {
+		return fmt.Errorf("ChatGPT plan usage requires the public OpenAI API base URL")
+	}
+	if config.APIKeyPassthrough || (config.TLSInsecureSkipVerify != nil && *config.TLSInsecureSkipVerify) {
+		return fmt.Errorf("ChatGPT plan usage requires a configured credential and TLS verification")
+	}
+	for header := range config.Headers {
+		if strings.EqualFold(header, "Authorization") || strings.EqualFold(header, "Host") {
+			return fmt.Errorf("ChatGPT plan usage does not allow overriding the Authorization or Host header")
+		}
+	}
+	if config.Temperature != nil || config.TopP != nil || config.MaxTokens != nil || config.MaxCompletionTokens != nil {
+		return fmt.Errorf("ChatGPT plan usage does not support temperature, topP, maxTokens or maxCompletionTokens")
+	}
+	return nil
 }
 
 // resolveOpenAIAPIKey resolves the data-plane API key for the OpenAI provider.

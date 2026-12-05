@@ -19,7 +19,7 @@ import (
 
 // CredentialPlaceholder satisfies SDKs that require a configured API key.
 // The gateway overwrites the corresponding header with the configured credential.
-const CredentialPlaceholder = "kagent-credential-injected"
+const CredentialPlaceholder = env.EgressCredentialPlaceholder
 
 const (
 	mcpActorJWTHeader = "Authorization"
