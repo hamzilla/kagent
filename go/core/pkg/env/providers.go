@@ -4,6 +4,9 @@ package env
 // Managed runtimes receive configuration from the controller; credentials may
 // instead be injected into requests at the egress gateway.
 
+// EgressCredentialPlaceholder is replaced with the bound credential by the egress gateway.
+const EgressCredentialPlaceholder = "kagent-credential-injected"
+
 // OpenAI
 var (
 	OpenAIAPIKey = RegisterStringVar(
@@ -11,6 +14,13 @@ var (
 		"",
 		"API key for OpenAI. Upgrade tests fall back to a placeholder when unset or empty.",
 		ComponentAgentRuntime, ComponentCLI, ComponentTesting,
+	)
+
+	OpenAIChatGPTPlan = RegisterBoolVar(
+		"KAGENT_OPENAI_CHATGPT_PLAN",
+		false,
+		"Use the public OpenAI Responses API with a Sign in with ChatGPT access token.",
+		ComponentAgentRuntime,
 	)
 
 	OpenAIOrganization = RegisterStringVar(

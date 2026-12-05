@@ -25,7 +25,7 @@ func TestGenaiContentsToResponsesInput(t *testing.T) {
 			{Role: "user", Parts: []*genai.Part{{Text: "hello"}}},
 		}, &genai.GenerateContentConfig{
 			SystemInstruction: &genai.Content{Parts: []*genai.Part{{Text: "be helpful"}}},
-		})
+		}, false)
 		if instructions != "be helpful" {
 			t.Fatalf("instructions = %q, want be helpful", instructions)
 		}
@@ -46,7 +46,7 @@ func TestGenaiContentsToResponsesInput(t *testing.T) {
 		input, _, _ := genaiContentsToResponsesInput([]*genai.Content{
 			{Role: "model", Parts: []*genai.Part{fc}},
 			{Role: "user", Parts: []*genai.Part{fr}},
-		}, nil)
+		}, nil, false)
 		if len(input) != 2 {
 			t.Fatalf("len(input) = %d, want 2", len(input))
 		}
@@ -68,7 +68,7 @@ func TestGenaiContentsToResponsesInput(t *testing.T) {
 		contents := []*genai.Content{
 			{Role: "model", Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "call_1", Name: "ping", Args: nil}}}},
 		}
-		input, _, _ := genaiContentsToResponsesInput(contents, nil)
+		input, _, _ := genaiContentsToResponsesInput(contents, nil, false)
 		if len(input) == 0 || input[0].OfFunctionCall == nil {
 			t.Fatalf("input = %#v, want function_call item", input)
 		}
@@ -298,7 +298,7 @@ func TestGenaiContentsToResponsesInput_Image(t *testing.T) {
 			{Text: "what is this?"},
 			{InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte{0x89, 0x50}}},
 		},
-	}}, nil)
+	}}, nil, false)
 	if len(input) != 1 || input[0].OfMessage == nil {
 		t.Fatalf("input = %#v", input)
 	}
@@ -319,7 +319,7 @@ func TestGenaiContentsToResponsesInput_DocumentBytes(t *testing.T) {
 			{Text: "summarize"},
 			{InlineData: &genai.Blob{MIMEType: "Application/PDF; name=report.pdf", Data: []byte("%PDF-"), DisplayName: "report.pdf"}},
 		},
-	}}, nil)
+	}}, nil, false)
 	require.NoError(t, err)
 	b, err := json.Marshal(input[0].OfMessage)
 	require.NoError(t, err)
@@ -402,7 +402,7 @@ func TestGenaiContentsToResponsesInput_FileCap(t *testing.T) {
 		{"newest file over the cap alone", []*genai.Content{user(file{"big.pdf", 51 * mb})}, nil, []string{"big.pdf"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			input, _, err := genaiContentsToResponsesInput(tc.contents, nil)
+			input, _, err := genaiContentsToResponsesInput(tc.contents, nil, false)
 			require.NoError(t, err)
 			var sent, notes []string
 			for _, item := range input {
@@ -497,7 +497,7 @@ func TestGenaiContentsToResponsesInput_Links(t *testing.T) {
 			link(image, "image/png", ""),
 			link("http://files.example.com/notes.txt", "text/plain", ""),
 			link("https://files.example.com/blob", "", ""),
-		)}, nil)
+		)}, nil, false)
 		require.NoError(t, err)
 		require.Len(t, input, 1)
 		require.JSONEq(t, `{"role":"user","content":[
@@ -516,7 +516,7 @@ func TestGenaiContentsToResponsesInput_Links(t *testing.T) {
 			link(pdf, "application/pdf", ""),
 			genai.NewPartFromText("Amendment:"),
 			link("https://files.example.com/amendment.pdf", "application/pdf", ""),
-		)}, nil)
+		)}, nil, false)
 		require.NoError(t, err)
 		require.JSONEq(t, `{"role":"user","content":[
 			{"type":"input_text","text":"Contract:"},
@@ -531,7 +531,7 @@ func TestGenaiContentsToResponsesInput_Links(t *testing.T) {
 			user(genai.NewPartFromText("read this"), link(pdf, "application/pdf", "")),
 			{Role: "model", Parts: []*genai.Part{genai.NewPartFromText("done")}},
 			user(genai.NewPartFromText("and page 2?")),
-		}, nil)
+		}, nil, false)
 		require.NoError(t, err)
 		require.Len(t, input, 3)
 		require.JSONEq(t, `{"role":"user","content":[{"type":"input_text","text":"read this"},{"type":"input_file","file_url":"`+pdf+`"}]}`, userContent(t, input[0]))
@@ -541,7 +541,7 @@ func TestGenaiContentsToResponsesInput_Links(t *testing.T) {
 	t.Run("non-http link in the newest user turn fails the request", func(t *testing.T) {
 		_, _, err := genaiContentsToResponsesInput([]*genai.Content{
 			user(genai.NewPartFromText("read this"), link("gs://bucket/report.pdf", "application/pdf", "")),
-		}, nil)
+		}, nil, false)
 		require.ErrorContains(t, err, `cannot send link "gs://bucket/report.pdf"`)
 	})
 }
