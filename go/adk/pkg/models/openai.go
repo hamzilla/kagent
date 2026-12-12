@@ -93,7 +93,10 @@ func NewOpenAIModel(ctx context.Context, config *OpenAIConfig) (*OpenAIModel, er
 		// client sends no Authorization header.
 		option.WithAPIKey(apiKey),
 	}
-	if chatGPTPlan {
+	if chatGPTPlan && config.APIKeyPassthrough {
+		// The caller's token is set per request (openAIPassthroughOpts).
+		opts = append(opts, option.WithBaseURL(config.BaseUrl), option.WithMaxRetries(0))
+	} else if chatGPTPlan {
 		if apiKey != env.EgressCredentialPlaceholder {
 			return nil, fmt.Errorf("ChatGPT plan usage requires an egress-bound Sign in with ChatGPT credential")
 		}
@@ -128,11 +131,17 @@ func validateChatGPTPlanConfig(config *OpenAIConfig) error {
 	if config.APIFormat != OpenAIAPIFormatResponses {
 		return fmt.Errorf("ChatGPT plan usage requires OpenAI apiFormat responses")
 	}
-	if config.BaseUrl != "" && config.BaseUrl != openAIPublicBaseURL && config.BaseUrl+"/" != openAIPublicBaseURL {
-		return fmt.Errorf("ChatGPT plan usage requires the public OpenAI API base URL")
+	if config.TLSInsecureSkipVerify != nil && *config.TLSInsecureSkipVerify {
+		return fmt.Errorf("ChatGPT plan usage requires TLS verification")
 	}
-	if config.APIKeyPassthrough || (config.TLSInsecureSkipVerify != nil && *config.TLSInsecureSkipVerify) {
-		return fmt.Errorf("ChatGPT plan usage requires a configured credential and TLS verification")
+	if config.APIKeyPassthrough {
+		// Behind an AI gateway: the gateway validates the caller's token and
+		// replaces it with the plan credential, so the runtime calls the gateway.
+		if config.BaseUrl == "" {
+			return fmt.Errorf("ChatGPT plan usage with tokenPassthrough requires the AI gateway base URL")
+		}
+	} else if config.BaseUrl != "" && config.BaseUrl != openAIPublicBaseURL && config.BaseUrl+"/" != openAIPublicBaseURL {
+		return fmt.Errorf("ChatGPT plan usage requires the public OpenAI API base URL")
 	}
 	for header := range config.Headers {
 		if strings.EqualFold(header, "Authorization") || strings.EqualFold(header, "Host") {

@@ -390,3 +390,38 @@ func TestChatGPTPlanReportsNestedStreamErrorCode(t *testing.T) {
 		require.Equal(t, 1, calls)
 	})
 }
+
+func TestChatGPTPlanBehindAIGateway(t *testing.T) {
+	t.Run("Given plan mode with tokenPassthrough and a gateway base URL, when ADK calls the model, assert the request goes to the gateway with the caller's bearer and plan request shaping", func(t *testing.T) {
+		t.Setenv("KAGENT_OPENAI_CHATGPT_PLAN", "true")
+		m, err := NewOpenAIModel(t.Context(), &OpenAIConfig{
+			Model: "gpt-plan", APIFormat: OpenAIAPIFormatResponses, APIKeyPassthrough: true,
+			BaseUrl: "http://ai-gateway.example.svc:8080/llm/chatgpt/personal-x-agent/v1",
+		})
+		require.NoError(t, err)
+		var requests int
+		setChatGPTPlanTestTransport(m, func(req *http.Request) (*http.Response, error) {
+			requests++
+			require.Equal(t, "http://ai-gateway.example.svc:8080/llm/chatgpt/personal-x-agent/v1/responses", req.URL.String())
+			require.Equal(t, "Bearer caller-jwt", req.Header.Get("Authorization"))
+			var body map[string]any
+			require.NoError(t, json.NewDecoder(req.Body).Decode(&body))
+			require.Equal(t, true, body["stream"])
+			require.Equal(t, false, body["store"])
+			return chatGPTPlanStream(`{"type":"response.output_text.delta","delta":"ok"}`, chatGPTPlanCompleted), nil
+		})
+		ctx := context.WithValue(t.Context(), BearerTokenKey, "caller-jwt")
+		req := &model.LLMRequest{Contents: []*genai.Content{{Role: genai.RoleUser, Parts: []*genai.Part{genai.NewPartFromText("Hello")}}}}
+		for resp, err := range m.GenerateContent(ctx, req, false) {
+			require.NoError(t, err)
+			require.Equal(t, "ok", resp.Content.Parts[0].Text)
+		}
+		require.Equal(t, 1, requests)
+	})
+
+	t.Run("Given plan mode with tokenPassthrough, when no base URL is set, assert startup rejects the model", func(t *testing.T) {
+		t.Setenv("KAGENT_OPENAI_CHATGPT_PLAN", "true")
+		_, err := NewOpenAIModel(t.Context(), &OpenAIConfig{APIFormat: OpenAIAPIFormatResponses, APIKeyPassthrough: true})
+		require.ErrorContains(t, err, "requires the AI gateway base URL")
+	})
+}
